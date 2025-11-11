@@ -1,0 +1,148 @@
+services:
+  minio:
+    image: minio/minio:latest
+    container_name: minio
+    command: server /data --console-address ":9001"
+    networks:
+      - clickhouse_net
+    environment:
+      - MINIO_ROOT_USER=minio
+      - MINIO_ROOT_PASSWORD=minio123
+    ports:
+      - "9002:9000"   # S3 API
+      - "9001:9001"   # Web console
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  createbuckets:
+    image: minio/mc:latest
+    container_name: minio-setup
+    depends_on:
+      minio:
+        condition: service_healthy
+    networks:
+      - clickhouse_net
+    entrypoint: >
+      /bin/sh -c "
+      /usr/bin/mc alias set myminio http://minio:9000 minio minio123;
+      /usr/bin/mc mb myminio/cold-data --ignore-existing;
+      echo 'Bucket created successfully';
+      exit 0;
+      "
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8
+    container_name: clickhouse
+    depends_on:
+      createbuckets:
+        condition: service_completed_successfully
+    ports:
+      - "8123:8123"   # HTTP
+      - "9000:9000"   # Native TCP
+    networks:
+      - clickhouse_net
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      - ./minio.xml:/etc/clickhouse-server/config.d/minio.xml:ro
+    environment:
+      - CLICKHOUSE_DB=default
+      - CLICKHOUSE_USER=default
+      - CLICKHOUSE_PASSWORD=default
+
+  superset:
+    build: . 
+    container_name: superset
+    networks:
+      - clickhouse_net
+    env_file:
+      - .env
+    depends_on:
+      - clickhouse
+    volumes:
+      - ./superset_config.py:/app/pythonpath/superset_config.py:ro
+      - superset_home:/app/superset_home
+    ports:
+      - "8088:8088"
+    command:
+      [
+        "sh", "-c",
+        "superset db upgrade && \
+        superset fab create-admin --username $${SUPERSET_ADMIN_USERNAME} --password $${SUPERSET_ADMIN_PASSWORD} --firstname Admin --lastname User --email $${SUPERSET_ADMIN_EMAIL} || true && \
+        superset init && \
+        superset run -h 0.0.0.0 -p 8088 --with-threads --reload --debug"
+      ]
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.0.3
+    container_name: zookeeper
+    networks:
+      - clickhouse_net
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    healthcheck:
+      test: ['CMD', 'cub', 'zk-ready', 'zookeeper:2181', '60']
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    volumes:
+      - zookeeper-data:/var/lib/zookeeper/data
+      - zookeeper-log:/var/lib/zookeeper/log
+
+  kafka:
+    image: confluentinc/cp-kafka:7.0.3
+    container_name: kafka
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    networks:
+      - clickhouse_net
+    ports:
+      - "29092:29092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: 'zookeeper:2181'
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,PLAINTEXT_HOST://0.0.0.0:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    healthcheck:
+      test: ["CMD", "cub", "kafka-ready", "-b", "localhost:9092", "1", "120"]
+      interval: 10s
+      timeout: 10s
+      start_period: 60s
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+
+  kafka-setup:
+    image: confluentinc/cp-kafka:7.0.1
+    container_name: kafka_setup
+    depends_on:
+      kafka:
+        condition: service_healthy
+    networks:
+      - clickhouse_net
+    command: >
+      bash -c "
+        echo 'Creating topic user_events...' &&
+        kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic user_events --partitions 2 --replication-factor 1 &&
+        echo 'Topic created successfully.'
+      "
+
+volumes:
+  clickhouse_data:
+  superset_home:
+  minio_data:
+  zookeeper-data:
+  kafka-data:
+  zookeeper-log:
+
+networks:
+  clickhouse_net:
+    driver: bridge

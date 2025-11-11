@@ -1,0 +1,36 @@
+
+
+-- run clickhouse test date transformation
+python3 test_clickhouse.py
+
+-- create clickhouse table
+python3 create_clickhouse_table.py
+
+-- generate data to kafka
+python3 generate_data.py
+
+-- connect to clickhouse client cli
+docker exec -it clickhouse clickhouse-client -u default --password default
+
+-- superset query STACKED BAR CHART TOP 10 URLS BY TOTAL ACTIVITIES WITH EACH TYPE OF ACTIVITY COUNT
+
+FROM (WITH top_urls AS (
+    SELECT url
+    FROM user_events
+    GROUP BY url
+    ORDER BY COUNT(*) DESC
+    LIMIT 10
+)
+SELECT 
+    u.url,
+    COUNT(*) as total_count,
+    countIf(event_type = 'liked') as total_liked,
+    countIf(event_type = 'viewed') as total_viewed,
+    countIf(event_type = 'bookmarked') as total_bookmarked,
+    countIf(event_type = 'commented') as total_commented
+FROM user_events u
+INNER JOIN top_urls t ON u.url = t.url
+GROUP BY u.url
+ORDER BY total_count DESC
+) AS `virtual_table` GROUP BY `url` ORDER BY `SUM(total_liked)_1921ef` DESC
+ LIMIT 1000;
